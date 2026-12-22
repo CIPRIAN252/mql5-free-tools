@@ -1,6 +1,6 @@
 # MQL5 free tools
 
-Small free tools for MetaTrader 5 (and one for MetaTrader 4) that I wrote while testing trading robots: session boxes with correct daylight saving, a lot size calculator, and three checks that tell you how far back your broker's data really goes. The source code is here; every tool is also published on mql5.com.
+Small free tools for MetaTrader 5 (and one for MetaTrader 4) that I wrote while testing trading robots: session boxes with correct daylight saving, a lot size calculator, three checks that tell you how far back your broker's data really goes, and helpers for stop-out arithmetic, parameter sensitivity and per-year tests. The source code is here; every tool is also published on mql5.com.
 
 None of these tools is a trading system and none of them promises a result. They help you check your own tests and set up your own charts.
 
@@ -12,6 +12,9 @@ None of these tools is a trading system and none of them promises a result. They
 | [History Depth Check](history-depth-check) | MT5 script | Shows how many bars a program can read on each timeframe and from what date. It flags timeframes where "Max bars in chart" cuts off older history. | [CodeBase](https://www.mql5.com/en/code/80064) |
 | [Real Tick Coverage](real-tick-coverage) | MT5 script | Estimates, month by month, where your broker's real tick history exists. It samples four days a month with four 10-minute probes each, so it is a sample, not a full scan. It helps you judge how much of an "every tick based on real ticks" test is really recorded data. | [CodeBase](https://www.mql5.com/en/code/80581) |
 | [TesterSafeLots](tester-safe-lots-mt4) | MQL4 library | Risk-based lot size that stays correct in the MT4 Strategy Tester when the account currency is the base currency of the pair, for example USDJPY on a USD account. | [CodeBase](https://www.mql5.com/en/code/80311) |
+| [Grid Survival Calculator](grid-survival-calculator) | MT5 script | Enter the first lot, lot multiplier, distance between levels and number of levels. It uses your own account and symbol data to show how many levels the account can open and at which price the broker's stop out would close the whole grid. Places no orders. | [CodeBase](https://www.mql5.com/en/code/81093) |
+| [SetSensitivity](set-sensitivity) | MT5 script | Reads an EA preset (.set) and writes presets for a parameter sensitivity check: one file per numeric input, optimized only in a band around its value, plus one file with all inputs together. Places no orders and changes no settings. | [CodeBase](https://www.mql5.com/en/code/81142) |
+| [YearSplit](year-split) | MT5 script | Reads a Strategy Tester config (.ini) and writes one copy per calendar year, plus (by default) one run over the whole range and a PowerShell file that runs them one after another. The script itself does not start the tester; the PowerShell file does. | [CodeBase](https://www.mql5.com/en/code/81315) |
 
 ## Install
 
