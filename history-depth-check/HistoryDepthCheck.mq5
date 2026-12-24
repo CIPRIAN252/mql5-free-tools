@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Ghebanoaei Ciprian"
 #property link      "https://www.mql5.com/en/users/ciprian252"
-#property version   "1.00"
+#property version   "1.01"
 #property script_show_inputs
 
 input string InpSymbols = "";      // Symbols, comma separated (empty = chart symbol)
@@ -119,6 +119,93 @@ void CheckSymbol(const string sym, string &out)
   }
 
 //+------------------------------------------------------------------+
+//| The chart table: labels in a fixed width font, because Comment() |
+//| uses a proportional font and its columns do not line up          |
+//+------------------------------------------------------------------+
+#define OBJ_PREFIX "HDC_"
+#define FONT_NAME  "Consolas"
+#define FONT_SIZE  9
+#define LABEL_MAX  63   // a label cannot show more characters than this
+#define NOTE_COL   37   // the note starts after this many characters in a table row
+
+int g_labels = 0;
+
+void DrawLabel(const int x, const int y, const string text)
+  {
+   const string name = OBJ_PREFIX + IntegerToString(g_labels++);
+   if(!ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0))
+      return;
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, ChartGetInteger(0, CHART_COLOR_FOREGROUND));
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetString(0, name, OBJPROP_FONT, FONT_NAME);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, FONT_SIZE);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+  }
+
+//--- word wrap a text to LABEL_MAX characters, moving y down after each row
+void DrawWrapped(const int x, int &y, const int rowHeight, string text)
+  {
+   while(StringLen(text) > LABEL_MAX)
+     {
+      int cut = LABEL_MAX;
+      while(cut > 0 && StringGetCharacter(text, cut) != ' ')
+         cut--;
+      if(cut == 0)
+         cut = LABEL_MAX;
+      DrawLabel(x, y, StringSubstr(text, 0, cut));
+      y += rowHeight;
+      text = StringSubstr(text, cut);
+      StringTrimLeft(text);
+     }
+   DrawLabel(x, y, text);
+   y += rowHeight;
+  }
+
+bool IsTableRow(const string line)
+  {
+   for(int i = 0; i < ArraySize(TFS); i++)
+      if(StringFind(line, TfName(TFS[i]) + " ") == 0)
+         return true;
+   return false;
+  }
+
+void ShowTable(const string &lines[], const int count)
+  {
+   uint tw = 0, th = 0;
+   TextSetFont(FONT_NAME, -10 * FONT_SIZE);
+   string sample = "";
+   StringInit(sample, NOTE_COL, '0');
+   TextGetSize(sample, tw, th);
+   const int noteX = 10 + (int)tw;
+   const int rowHeight = (int)th + 2;
+
+   int y = 25;
+   for(int i = 0; i < count; i++)
+     {
+      if(lines[i] == "")
+         y += rowHeight;
+      else
+         if(IsTableRow(lines[i]) && StringLen(lines[i]) > NOTE_COL)
+           {
+            string head = StringSubstr(lines[i], 0, NOTE_COL);
+            StringTrimRight(head);
+            DrawLabel(10, y, head);
+            DrawWrapped(noteX, y, rowHeight, StringSubstr(lines[i], NOTE_COL));
+           }
+         else
+            DrawWrapped(10, y, rowHeight, lines[i]);
+      // under the title, so it stays visible when the table is taller than the chart
+      if(i == 0)
+         DrawWrapped(10, y, rowHeight, "To remove this table: run again with \"show on chart\" = false.");
+     }
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
 //| Script entry point                                               |
 //+------------------------------------------------------------------+
 void OnStart()
@@ -142,15 +229,21 @@ void OnStart()
      }
    if(IsStopped())
       return;
-   out += "Bars beyond \"Max bars in chart\" (Tools > Options > Charts) are not available to indicators,\n"
-          "EAs or scripts on live charts. Raise the setting and restart the terminal, or read the\n"
-          "history in smaller windows.\n";
+   // lines of at most 63 characters, so the chart shows them unwrapped
+   out += "Bars beyond \"Max bars in chart\" (Tools > Options > Charts)\n"
+          "are not available to indicators, EAs or scripts on live charts.\n"
+          "Raise the setting and restart the terminal, or read the history\n"
+          "in smaller windows.\n";
 
    string lines[];
    int k = StringSplit(out, '\n', lines);
    for(int i = 0; i < k; i++)
       Print(lines[i]);
+   Comment("");                       // text left on the chart by version 1.00
+   ObjectsDeleteAll(0, OBJ_PREFIX);   // table left by a previous run
    if(InpShowOnChart)
-      Comment(out);
+      ShowTable(lines, k);
+   else
+      ChartRedraw();
   }
 //+------------------------------------------------------------------+

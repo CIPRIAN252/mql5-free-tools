@@ -7,11 +7,11 @@
 //+------------------------------------------------------------------+
 #property copyright "Ghebanoaei Ciprian"
 #property link      "https://www.mql5.com/en/users/ciprian252"
-#property version   "1.01"
+#property version   "1.02"
 #property description "Session Range: Asia, London and New York session boxes with high, low, middle and size, drawn in each session's own time zone. Broker GMT offset and daylight saving handled automatically."
 #property indicator_chart_window
-#property indicator_buffers 0
-#property indicator_plots   0
+#property indicator_buffers 9
+#property indicator_plots   9
 
 enum ENUM_SR_ZONE
   {
@@ -67,6 +67,9 @@ input bool            Show_Size     = true;       // Range size label (pips on f
 input int             Extend_Hours  = 4;          // Extend high/low lines after the session (hours, 0 = off)
 input ENUM_TIMEFRAMES Max_Timeframe = PERIOD_H1;  // Hide the boxes above this timeframe
 
+input group "Buffers (for EAs, iCustom)"
+input int             Buffer_Days   = 60;         // Days of history in the buffers (0 = buffers off)
+
 #define PFX "SR1_"
 
 struct SessionDef
@@ -85,6 +88,17 @@ bool     g_tester  = false;
 bool     g_needFull = true;
 bool     g_winterKnown = false;
 datetime g_lastQuick = 0;
+
+// buffers: session 1 high, low, middle = 0,1,2; session 2 = 3,4,5; session 3 = 6,7,8
+struct BufSet
+  {
+   double v[];
+  };
+BufSet   g_b[9];
+bool     g_bufReset  = true;     // the whole history has to be filled again
+int      g_bufTries  = 0;        // retries while session price history is loading
+int      g_bufTotal  = 0;
+datetime g_bufSrcBar = 0;        // last source bar taken into the buffers
 
 //+------------------------------------------------------------------+
 //| Time helpers                                                     |
@@ -322,6 +336,151 @@ bool DrawDays(int days)
   }
 
 //+------------------------------------------------------------------+
+//| Buffers                                                          |
+//| Value on a chart bar = range of the latest session of that slot  |
+//| as known at the close of that bar (no look-ahead). After the     |
+//| session ends the final values are carried until the next one.    |
+//+------------------------------------------------------------------+
+struct Inst
+  {
+   datetime from;        // first source bar of this session
+   datetime to;          // session end
+   bool     unknown;     // price history not available
+   MqlRates r[];
+  };
+
+// M5 is enough only when both the chart bars and the session edges are multiples of 5 minutes
+ENUM_TIMEFRAMES SrcPeriod(int i)
+  {
+   int ps = PeriodSeconds();
+   if(ps % 300 != 0 || g_s[i].startMin % 5 != 0 || g_s[i].endMin % 5 != 0) return PERIOD_M1;
+   return PERIOD_M5;
+  }
+
+void EmptyRange(int i, int from, int total)
+  {
+   for(int b = 3 * i; b < 3 * i + 3; b++)
+      for(int k = from; k < total; k++) g_b[b].v[k] = EMPTY_VALUE;
+  }
+
+// fills bars [from,total) of one session slot; returns false if some price history was missing
+bool FillSession(int i, const datetime &time[], int from, int total)
+  {
+   SessionDef s = g_s[i];
+   EmptyRange(i, from, total);
+   if(!s.show) return true;
+   ENUM_TIMEFRAMES src = SrcPeriod(i);
+   datetime now = TimeCurrent();
+   datetime firstBar = time[from];
+   datetime utc0 = firstBar - BrokerOffset(firstBar - g_winter * 3600) * 3600;
+   datetime utc1 = now - BrokerOffset(now - g_winter * 3600) * 3600;
+   datetime day0 = utc0 - utc0 % 86400 - 7 * 86400;      // a week earlier: value carried over weekends
+   datetime day1 = utc1 - utc1 % 86400 + 86400;
+
+   Inst list[];
+   int cnt = 0;
+   bool ok = true;
+   for(datetime day = day0; day <= day1; day += 86400)
+     {
+      MqlDateTime m; TimeToStruct(day, m);
+      if(m.day_of_week == 0 || m.day_of_week == 6) continue;
+      datetime zs = day + s.startMin * 60;
+      datetime ze = day + s.endMin * 60;
+      if(s.endMin <= s.startMin) ze += 86400;
+      datetime t1 = UtcToServer(ZoneToUtc(s.zone, zs));
+      datetime t2 = UtcToServer(ZoneToUtc(s.zone, ze));
+      if(t1 > now) continue;
+      MqlRates r[];
+      int n = CopyRates(_Symbol, src, t1, MathMin(t2 - 1, now), r);
+      if(n == 0) continue;                                // holiday: keep the previous values
+      ArrayResize(list, cnt + 1, 64);
+      list[cnt].unknown = (n < 0);
+      list[cnt].from = (n < 0) ? t1 : r[0].time;
+      list[cnt].to = t2;
+      if(n < 0) ok = false;
+      else ArrayCopy(list[cnt].r, r);
+      cnt++;
+     }
+
+   int cur = -1, j = 0;
+   double hi = 0, lo = 0;
+   int ps = PeriodSeconds();
+   for(int k = from; k < total; k++)
+     {
+      datetime barEnd = time[k] + ps;
+      while(cur + 1 < cnt && list[cur + 1].from < barEnd) { cur++; j = 0; hi = -DBL_MAX; lo = DBL_MAX; }
+      if(cur < 0 || list[cur].unknown) continue;
+      int n = ArraySize(list[cur].r);
+      while(j < n && list[cur].r[j].time < barEnd)
+        {
+         hi = MathMax(hi, list[cur].r[j].high);
+         lo = MathMin(lo, list[cur].r[j].low);
+         j++;
+        }
+      g_b[3 * i].v[k]     = hi;
+      g_b[3 * i + 1].v[k] = lo;
+      g_b[3 * i + 2].v[k] = (hi + lo) / 2;
+     }
+   return ok;
+  }
+
+// fills from bar 'from'; returns false if something has to be retried
+bool FillBuffers(const datetime &time[], int from, int total)
+  {
+   bool ok = true;
+   datetime limit = TimeCurrent() - Buffer_Days * 86400;
+   int first = from;
+   while(first < total && time[first] < limit) first++;
+   for(int i = 0; i < 3; i++)
+     {
+      EmptyRange(i, from, first);
+      if(first < total && !FillSession(i, time, first, total)) ok = false;
+     }
+   return ok;
+  }
+
+void UpdateBuffers(const int rates_total, const int prev_calculated, const datetime &time[])
+  {
+   if(prev_calculated == 0 || g_bufReset)
+     {
+      for(int b = 0; b < 9; b++) ArrayInitialize(g_b[b].v, EMPTY_VALUE);
+     }
+   g_bufTotal = rates_total;
+   if(Buffer_Days <= 0 || PeriodSeconds() >= 86400 || !g_ruleKnown || !g_winterKnown) { g_bufReset = true; return; }
+
+   datetime srcBar = iTime(_Symbol, PERIOD_M1, 0);
+   bool full = (prev_calculated == 0 || g_bufReset);
+   int from = full ? 0 : (int)MathMax(0, prev_calculated - 2);
+   bool ok = FillBuffers(time, from, rates_total);
+   g_bufSrcBar = srcBar;
+   g_bufReset = false;
+   if(!ok && ++g_bufTries < 30) g_bufReset = true;      // price history still loading
+  }
+
+// between two M1 bars: extend the range of a running session with the current bar
+void TickBuffers(const int rates_total, const datetime &time[])
+  {
+   if(g_bufReset || rates_total < 1) return;
+   MqlRates m1[];
+   if(CopyRates(_Symbol, PERIOD_M1, 0, 1, m1) != 1) return;
+   int k = rates_total - 1;
+   if(m1[0].time < time[k]) return;
+   datetime utc = m1[0].time - BrokerOffset(m1[0].time - g_winter * 3600) * 3600;
+   for(int i = 0; i < 3; i++)
+     {
+      if(!g_s[i].show || g_b[3 * i].v[k] == EMPTY_VALUE) continue;
+      int z = (int)((utc + ZoneOffset(g_s[i].zone, utc) * 3600) % 86400) / 60;   // minute of day in the session zone
+      int a = g_s[i].startMin, e = g_s[i].endMin;
+      bool inside = (e > a) ? (z >= a && z < e) : (z >= a || z < e);
+      MqlDateTime m; TimeToStruct(utc + ZoneOffset(g_s[i].zone, utc) * 3600 - (e <= a && z < e ? 86400 : 0), m);
+      if(!inside || m.day_of_week == 0 || m.day_of_week == 6) continue;
+      g_b[3 * i].v[k]     = MathMax(g_b[3 * i].v[k], m1[0].high);
+      g_b[3 * i + 1].v[k] = MathMin(g_b[3 * i + 1].v[k], m1[0].low);
+      g_b[3 * i + 2].v[k] = (g_b[3 * i].v[k] + g_b[3 * i + 1].v[k]) / 2;
+     }
+  }
+
+//+------------------------------------------------------------------+
 int OnInit()
   {
    g_tester = (bool)MQLInfoInteger(MQL_TESTER);
@@ -334,9 +493,9 @@ int OnInit()
          Print("Session Range: invalid hours for session ", i + 1, " (use HH:MM)");
          return INIT_PARAMETERS_INCORRECT;
         }
-   if(Days_To_Show < 1 || Days_To_Show > 500 || Extend_Hours < 0 || Extend_Hours > 48)
+   if(Days_To_Show < 1 || Days_To_Show > 500 || Extend_Hours < 0 || Extend_Hours > 48 || Buffer_Days < 0 || Buffer_Days > 3000)
      {
-      Print("Session Range: Days_To_Show must be 1-500 and Extend_Hours 0-48");
+      Print("Session Range: Days_To_Show must be 1-500, Extend_Hours 0-48, Buffer_Days 0-3000");
       return INIT_PARAMETERS_INCORRECT;
      }
 
@@ -352,6 +511,18 @@ int OnInit()
      }
    g_ruleTries = 0;
    g_needFull = true;
+   g_bufReset = true;
+   g_bufTries = 0;
+   for(int b = 0; b < 9; b++)
+     {
+      int i = b / 3;
+      string what = (b % 3 == 0) ? "high" : (b % 3 == 1) ? "low" : "middle";
+      SetIndexBuffer(b, g_b[b].v, INDICATOR_DATA);
+      PlotIndexSetInteger(b, PLOT_DRAW_TYPE, DRAW_NONE);
+      PlotIndexSetDouble(b, PLOT_EMPTY_VALUE, EMPTY_VALUE);
+      PlotIndexSetString(b, PLOT_LABEL, g_s[i].name + " " + what);
+     }
+   IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
    if(!g_tester) EventSetTimer(2);
    return INIT_SUCCEEDED;
   }
@@ -387,7 +558,7 @@ void UpdateWinter()
    if(cur < -12 || cur > 14) return;
    bool dst = (g_rule == SR_DST_US && UsDst(gmt)) || (g_rule == SR_DST_EU && EuDst(gmt));
    int w = cur - (dst ? 1 : 0);
-   if(w != g_winter) { g_winter = w; ObjectsDeleteAll(0, PFX); g_needFull = true; }
+   if(w != g_winter) { g_winter = w; ObjectsDeleteAll(0, PFX); g_needFull = true; g_bufReset = true; }
    g_winterKnown = true;
   }
 
@@ -412,19 +583,34 @@ void Refresh()
      }
   }
 
-void OnTimer() { Refresh(); }
+void OnTimer()
+  {
+   Refresh();
+   if(g_bufReset && g_bufTotal > 0)        // no ticks (weekend): fill the buffers from the timer
+     {
+      datetime t[];
+      if(CopyTime(_Symbol, _Period, 0, g_bufTotal, t) == g_bufTotal)
+         UpdateBuffers(g_bufTotal, 0, t);
+     }
+  }
 
 int OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[],
                 const double &open[], const double &high[], const double &low[], const double &close[],
                 const long &tick_volume[], const long &volume[], const int &spread[])
   {
-   if(Period() > Max_Timeframe)
-     {
-      if(prev_calculated == 0) ObjectsDeleteAll(0, PFX);
-      return rates_total;
-     }
+   bool hidden = (Period() > Max_Timeframe);
+   if(hidden && prev_calculated == 0) ObjectsDeleteAll(0, PFX);
    if(prev_calculated == 0) g_needFull = true;
-   Refresh();
+   // in a non visual test there is no chart to draw on
+   bool draw = !hidden && !(g_tester && !MQLInfoInteger(MQL_VISUAL_MODE));
+   if(draw) Refresh();
+   else if(Buffer_Days > 0) { ResolveRule(); UpdateWinter(); }
+
+   datetime srcBar = iTime(_Symbol, PERIOD_M1, 0);
+   if(prev_calculated == rates_total && !g_bufReset && srcBar == g_bufSrcBar)
+      TickBuffers(rates_total, time);
+   else
+      UpdateBuffers(rates_total, prev_calculated, time);
    return rates_total;
   }
 //+------------------------------------------------------------------+
